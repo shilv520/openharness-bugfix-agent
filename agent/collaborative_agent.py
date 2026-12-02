@@ -42,32 +42,24 @@ def get_llm_config():
 
 
 async def call_llm(prompt: str, max_tokens: int = 2000) -> str:
-    """调用LLM"""
-    config = get_llm_config()
-    api_key = config["api_key"]
-    base_url = config["base_url"]
-    model = config["model"]
+    """调用 LLM —— 统一走 agent.llm_client.llm_complete。
 
-    if not api_key:
+    旧实现直连 get_llm_config() 的 OPENAI_* `/chat/completions`：凭据一失效
+    （换 Anthropic 协议端点后）这条路径就静默劣化成"模拟结果"/调用失败。
+    收敛到 llm_complete 后自动适配 Anthropic Messages / OpenAI 两种协议，
+    与 server 管线、MCP 工具共用同一后端配置（环境 ANTHROPIC_* 优先）。
+    """
+    from agent.llm_client import is_llm_configured, llm_complete
+
+    if not is_llm_configured():
         return "模拟结果"
 
     try:
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            response = await client.post(
-                f"{base_url}/chat/completions",
-                headers={"Authorization": f"Bearer {api_key}"},
-                json={
-                    "model": model,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "temperature": 0.3,
-                    "max_tokens": max_tokens
-                }
-            )
-
-            if response.status_code == 200:
-                return response.json()["choices"][0]["message"]["content"]
-            else:
-                return f"API错误: {response.status_code}"
+        return await llm_complete(
+            [{"role": "user", "content": prompt}],
+            max_tokens=max_tokens,
+            temperature=0.3,
+        )
     except Exception as e:
         return f"调用失败: {str(e)}"
 

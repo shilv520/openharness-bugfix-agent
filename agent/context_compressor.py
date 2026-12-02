@@ -362,44 +362,17 @@ class ContextCompressor:
             logger.warning(f"[Compressor] Offload failed: {e}")
 
     async def _call_llm(self, messages: List[Dict[str, str]]) -> str:
-        """调用LLM API"""
-        import os
+        """调用 LLM 做摘要。
 
-        api_key = (
-            self.llm_config.get("api_key") or
-            self.llm_config.get("openai_api_key") or
-            os.environ.get("DEEPSEEK_API_KEY") or
-            os.environ.get("OPENAI_API_KEY")
+        统一走 agent.llm_client.llm_complete（自动适配 Anthropic/OpenAI 协议）。
+        注意：推理模型的 thinking 块不会进入摘要——llm_complete 只取 text 块，
+        所以压缩比不受 thinking 影响。
+        """
+        from agent.llm_client import llm_complete
+
+        return await llm_complete(
+            messages, max_tokens=300, temperature=0.3, config=self.llm_config
         )
-        base_url = (
-            self.llm_config.get("base_url") or
-            self.llm_config.get("openai_base_url", "https://api.deepseek.com/v1")
-        )
-        model = self.llm_config.get("model", self.model)
-
-        import aiohttp
-        headers = {
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
-        }
-        payload = {
-            "model": model,
-            "messages": messages,
-            "max_tokens": 300,
-            "temperature": 0.3,
-        }
-
-        async with aiohttp.ClientSession() as session:
-            async with session.post(
-                f"{base_url}/chat/completions",
-                headers=headers,
-                json=payload,
-                timeout=aiohttp.ClientTimeout(total=30),
-            ) as resp:
-                if resp.status != 200:
-                    raise RuntimeError(f"LLM API error {resp.status}")
-                data = await resp.json()
-                return data["choices"][0]["message"]["content"]
 
     def _digest_to_line(self, digest: MessageDigest) -> str:
         return f"[历史摘要] {digest.content}"

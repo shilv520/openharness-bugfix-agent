@@ -19,7 +19,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from .progressive import SkillFrontmatter, SkillScope, compute_checksum
+from .progressive import SkillFrontmatter, SkillScope, compute_checksum, safe_relative_path
 
 logger = logging.getLogger("skills.persistence")
 
@@ -158,6 +158,8 @@ class SkillPersistence:
                     "hit_count": fm.hit_count,
                     "last_hit_at": fm.last_hit_at,
                     "archived_from": fm.archived_from,
+                    "effective_hits": fm.effective_hits,
+                    "failed_hits": fm.failed_hits,
                 }
                 self._redis.hset(self._redis_key_meta(name), mapping=meta)
                 self._redis.sadd(self._redis_key_scope(fm.scope.value), name)
@@ -188,6 +190,8 @@ class SkillPersistence:
                         "hit_count": fm.hit_count,
                         "last_hit_at": fm.last_hit_at,
                         "archived_from": fm.archived_from,
+                        "effective_hits": fm.effective_hits,
+                        "failed_hits": fm.failed_hits,
                     }],
                 )
                 logger.info(f"[SkillPersist] ChromaDB indexed: {name}")
@@ -232,6 +236,8 @@ class SkillPersistence:
                         hit_count=int(data.get("hit_count", 0) or 0),
                         last_hit_at=data.get("last_hit_at", ""),
                         archived_from=data.get("archived_from", ""),
+                        effective_hits=int(data.get("effective_hits", 0) or 0),
+                        failed_hits=int(data.get("failed_hits", 0) or 0),
                     )
             except Exception as e:
                 logger.warning(f"[SkillPersist] Redis get failed for {name}: {e}")
@@ -399,12 +405,45 @@ class SkillPersistence:
         fm.last_hit_at = now
         return True
 
+    def record_outcome(self, name: str, passed: bool) -> bool:
+        """记录一次硬裁判效果样本：注入该 skill 的任务被判 pass/fail。
+
+        与 record_usage 的分工——usage 记"被用过"（频率信号），
+        outcome 记"用了有没有用"（效果信号）。做梦机制两者都消费：
+        频率决定常规归档/复活，效果决定"高频但有害"的降级与复活门槛。
+        """
+        field = "effective_hits" if passed else "failed_hits"
+        if self._redis:
+            try:
+                key = self._redis_key_meta(name)
+                if not self._redis.exists(key):
+                    return False
+                self._redis.hincrby(key, field, 1)
+                return True
+            except Exception as e:
+                logger.warning(f"[SkillPersist] record_outcome Redis failed: {e}")
+
+        # Fallback
+        fm = self._fallback.get(name)
+        if fm is None:
+            return False
+        if passed:
+            fm.effective_hits += 1
+        else:
+            fm.failed_hits += 1
+        return True
+
     def get_usage(self, name: str) -> Dict:
-        """Return {hit_count, last_hit_at} for a skill."""
+        """Return {hit_count, last_hit_at, effective_hits, failed_hits} for a skill."""
         fm = self.get_skill_meta(name)
         if fm is None:
-            return {"hit_count": 0, "last_hit_at": ""}
-        return {"hit_count": fm.hit_count, "last_hit_at": fm.last_hit_at}
+            return {"hit_count": 0, "last_hit_at": "", "effective_hits": 0, "failed_hits": 0}
+        return {
+            "hit_count": fm.hit_count,
+            "last_hit_at": fm.last_hit_at,
+            "effective_hits": fm.effective_hits,
+            "failed_hits": fm.failed_hits,
+        }
 
     # ── Generic Memory Store（用 memory 兜底）──────────────────
 
@@ -466,7 +505,7 @@ class SkillPersistence:
                 if not fm.name:
                     fm.name = child.name if child.is_dir() else child.stem
                 fm.scope = scope
-                fm.path = str(skill_md.resolve().relative_to(Path.cwd()))
+                fm.path = safe_relative_path(skill_md)
                 if not fm.created_at:
                     fm.created_at = datetime.now().isoformat()
                 self.store_skill(fm)

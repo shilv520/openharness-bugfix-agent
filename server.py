@@ -113,6 +113,15 @@ def _hash_pwd(pwd: str) -> str:
 _components: Dict[str, Any] = {}
 _component_lock = asyncio.Lock()
 
+# 上下文压缩窗口（token）。生产默认 6000；评估 harness 会临时调小，
+# 好让压缩机制在小合成任务上也能触发（否则 code[:3000]≈750 token 永远够不到 6000×0.8）。
+_COMPRESSION_WINDOW = 6000
+
+# 压缩后最少保留的消息条数。生产默认 4；评估 harness 会临时调小到 2，
+# 否则短合成任务（4 个 agent 才 6 条消息）里 compress() 永远因消息数不足直接返回。
+# 注意窗口必须 > reserved_output_tokens(2000)，available 才是正数、阈值才有意义。
+_COMPRESSION_MIN_KEEP = 4
+
 
 async def _init_components() -> Dict[str, Any]:
     """延迟初始化所有 15+ 组件（仅首次调用时执行）"""
@@ -212,7 +221,8 @@ async def _init_components() -> Dict[str, Any]:
         for fm in all_fms:
             if fm.scope.value in ("user", "downloaded"):
                 matched = await skill_router.route(fm)
-                for agent in matched:
+                # route() 返回 MatchResult（.agents 才是 agent 名列表），不能直接迭代
+                for agent in matched.agents:
                     _skill_assignments.setdefault(agent, []).append(fm.name)
         if _skill_assignments:
             logger.info(f"  ✓ SkillRouter: {_skill_assignments}")
@@ -386,7 +396,11 @@ _AVAILABLE_AGENTS = {
     },
     "code-fixer": {
         "title": "生成修复补丁",
-        "task": "根据分析结果生成精确、安全、最小化的代码修复补丁。保持代码风格一致，不引入新问题。",
+        "task": ("根据分析结果生成精确、安全、最小化的代码修复补丁。保持代码风格一致，不引入新问题。"
+                 "必须保持原有类名、方法签名和全部修饰符（static/final 等）不变——禁止改名"
+                 "（如 Bug 不能改成 Calculator）、禁止丢 static（修复会被真编译硬判，签名变了必挂）。"
+                 "fixed_code 字段给完整的类文件（含 class 声明、可直接编译），不要只给单个方法、"
+                 "不要包 JSON schema 对象、不要只给 diff。"),
         "depends_on_agents": ["bug-analyzer", "code-reviewer"],  # 至少需要审查结果
         "triggers": ["修复", "fix", "补丁", "patch", "改", "修", "correct"],
     },
@@ -476,12 +490,9 @@ async def _llm_classify_task(
 ) -> Optional[List[Dict[str, Any]]]:
     """用 LLM 做一次轻量分类，决定需要哪些 Agent。"""
     try:
-        import os as _os
-        api_key = _os.environ.get("OPENAI_API_KEY", "")
-        base_url = _os.environ.get("OPENAI_BASE_URL", "https://api.deepseek.com/v1")
-        model = _os.environ.get("DEEPSEEK_MODEL", "deepseek-v4-pro")
+        from agent.llm_client import is_llm_configured, llm_complete
 
-        if not api_key:
+        if not is_llm_configured():
             return None
 
         prompt = f"""你是任务分类器。根据用户的描述，判断需要哪些 Agent 参与。
@@ -501,32 +512,37 @@ async def _llm_classify_task(
 
 只输出 JSON 数组。"""
 
-        import httpx
-        async with httpx.AsyncClient(timeout=15) as client:
-            resp = await client.post(
-                f"{base_url}/chat/completions",
-                headers={"Authorization": f"Bearer {api_key}"},
-                json={
-                    "model": model,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "temperature": 0.3,
-                    "max_tokens": 200,
-                },
-            )
-            content = resp.json()["choices"][0]["message"]["content"]
+        content = await llm_complete(
+            [{"role": "user", "content": prompt}],
+            max_tokens=200, temperature=0.3,
+        )
+        if content:
             # 提取 JSON 数组
             import re as _re
             match = _re.search(r"\[[\s\S]*\]", content)
             if match:
                 raw_plan = json.loads(match.group())
-                # 补全 task 字段
+                # 补全 task/title + 丢弃未知 agent。
+                # 注意：prompt 示例自带 task 字段，模型几乎总会输出 task——
+                # 旧代码把 title 补全绑在 "task" not in step 上，导致 title
+                # 永远缺失、下游 step["title"] KeyError。潜伏 bug：评测/关键词
+                # 路径从不走这里，第一次真实 LLM 规划（无关键词命中的描述）就炸。
+                plan = []
                 for step in raw_plan:
+                    if not isinstance(step, dict):
+                        continue
                     agent = step.get("agent", "")
-                    if agent in _AVAILABLE_AGENTS and "task" not in step:
-                        step["task"] = _AVAILABLE_AGENTS[agent]["task"].format(language=language)
-                        step["title"] = _AVAILABLE_AGENTS[agent]["title"]
+                    cfg = _AVAILABLE_AGENTS.get(agent)
+                    if cfg is None:
+                        logger.warning(f"[PlanAgents] LLM plan drop unknown agent: {agent!r}")
+                        continue
+                    if not step.get("task"):
+                        step["task"] = cfg["task"].format(language=language)
+                    if not step.get("title"):
+                        step["title"] = cfg["title"]
                     step.setdefault("depends_on_agents", [])
-                return raw_plan
+                    plan.append(step)
+                return plan or None
         return None
     except Exception as e:
         logger.warning(f"[PlanAgents] LLM classification failed: {e}")
@@ -534,28 +550,20 @@ async def _llm_classify_task(
 
 
 async def _call_llm_text(prompt: str, max_tokens: int = 2000) -> str:
-    """调用 LLM 返回纯文本（供 Discussion/Feedback 协议使用）。"""
-    api_key = os.environ.get("OPENAI_API_KEY") or os.environ.get("DEEPSEEK_API_KEY")
-    if not api_key:
+    """调用 LLM 返回纯文本（供 Discussion/Feedback 协议使用）。
+
+    统一走 agent.llm_client.llm_complete（自动适配 Anthropic/OpenAI 协议），
+    保留原有「无 key → 模拟结果 / 出错 → 错误串」的优雅降级，让离线也能跑通管线。
+    """
+    from agent.llm_client import is_llm_configured, llm_complete
+
+    if not is_llm_configured():
         return "模拟结果"
-    base_url = os.environ.get("OPENAI_BASE_URL", "https://api.deepseek.com/v1").rstrip("/")
-    model = os.environ.get("DEEPSEEK_MODEL", "deepseek-chat")
     try:
-        import httpx
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            resp = await client.post(
-                f"{base_url}/chat/completions",
-                headers={"Authorization": f"Bearer {api_key}"},
-                json={
-                    "model": model,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "temperature": 0.3,
-                    "max_tokens": max_tokens,
-                },
-            )
-            if resp.status_code == 200:
-                return resp.json()["choices"][0]["message"]["content"]
-            return f"API错误: {resp.status_code}"
+        return await llm_complete(
+            [{"role": "user", "content": prompt}],
+            max_tokens=max_tokens, temperature=0.3,
+        )
     except Exception as e:
         return f"调用失败: {str(e)}"
 
@@ -583,17 +591,102 @@ async def _run_discussion(session_id: str, results: Dict, pipeline_ctx: Dict, co
         return None
 
 
+def _parse_fix_payload(raw: str) -> Dict[str, str]:
+    """从 fixer 原始报告解析机器可读的修复字段。
+
+    真实 LLM 的 fixer 报告通常是 JSON：{"patch": "...", "fixed_code": "..."}。
+    历史 bug：直接拿原文 [:500]/[:800] 截断当补丁——JSON 被拦腰截断、
+    字面 \\n 转义没还原，外部硬裁判（javac 编译 + 跑测试）必然 compile_error。
+    返回 {"patch": str, "fixed_code": str}；解析不出时两字段回退为原文（全长）。
+    """
+    import re as _re
+
+    if not raw:
+        return {"patch": "", "fixed_code": ""}
+    text = raw.strip()
+    fence = _re.search(r"```(?:json)?\s*([\s\S]*?)```", text)
+    if fence and '"patch"' in fence.group(1):
+        text = fence.group(1).strip()
+    try:
+        data = json.loads(text)
+        if isinstance(data, dict):
+            return {
+                "patch": _as_code_str(data.get("patch")),
+                "fixed_code": _as_code_str(data.get("fixed_code")),
+            }
+    except Exception:
+        pass
+    return {"patch": raw, "fixed_code": raw}
+
+
+def _as_code_str(v) -> str:
+    """把修复字段规整成纯文本代码。
+
+    真实事故（2026-11-07 web 复现）：qwen 把代码包进 schema 样式对象
+    {"type":"string","description":"public class ..."}，旧代码 str(dict)
+    直接把 Python repr 当 fixed_code 返回。dict 按常见代码键递归取文本，
+    list 取第一个有代码的元素。
+    """
+    if v is None:
+        return ""
+    if isinstance(v, str):
+        return v
+    if isinstance(v, dict):
+        for k in ("description", "code", "content", "text", "value",
+                  "fixed_code", "patch", "diff"):
+            if k in v:
+                got = _as_code_str(v[k])
+                if got:
+                    return got
+        return ""
+    if isinstance(v, (list, tuple)):
+        for item in v:
+            got = _as_code_str(item)
+            if got:
+                return got
+        return ""
+    return str(v)
+
+
+# bug 类型关键词表（确定性、零成本）。描述优先于审查报告——用户意图
+# 比 reviewer 的泛泛提及更可信。归纳器按 bug_type 分组，全都落进
+# "multi-agent-fix" 一个大杂烩组等于没有分组。
+_BUG_TYPE_PATTERNS = [
+    ("null-pointer", ["空指针", "nullpointer", "npe", "null pointer", "判空", "null 值", "null值"]),
+    ("divide-by-zero", ["除零", "除以零", "divide by zero", "division by zero", "除数为0", "除数为 0", "arithmeticexception"]),
+    ("index-out-of-bounds", ["越界", "outofbounds", "out of bounds", "下标", "indexoutofbounds"]),
+    ("integer-overflow", ["溢出", "overflow"]),
+    ("integer-division", ["整除", "整数除法", "integer division", "intdiv", "浮点除法", "精度丢失"]),
+    ("string-comparison", ["字符串比较", "strcmp", "strequals", ".equals"]),
+    ("off-by-one", ["off-by-one", "offbyone", "差一"]),
+    ("resource-leak", ["泄漏", "leak", "未关闭"]),
+    ("syntax-error", ["语法", "syntax", "编译错误"]),
+]
+
+
+def _classify_bug_type(description: str, review_report: str) -> str:
+    """从描述/审查报告里确定性归类 bug 类型（归纳分组用）。"""
+    for text in (description or "", review_report or ""):
+        low = text.lower()
+        for bug_type, kws in _BUG_TYPE_PATTERNS:
+            for kw in kws:
+                if kw.lower() in low:
+                    return bug_type
+    return "multi-agent-fix"
+
+
 async def _run_feedback_loop(session_id: str, results: Dict, pipeline_ctx: Dict, comm_bus):
     """Fixer ↔ Validator 反馈循环（验证 + 打回重改），返回 validator 的 SubAgentResult。"""
     from agent.communication import FeedbackProtocol
     from agent.delegation.sub_agent import SubAgentResult
-    fixer_report = (results["code-fixer"].report or "")[:500]
+    # 全长解析 fixer 报告（旧写法 [:500] 会把 JSON 补丁截断，validator 验的是残缺文本）
+    initial_patch = _parse_fix_payload(results["code-fixer"].report or "")
     start = time.time()
     fb = FeedbackProtocol(comm_bus, _call_llm_text)
     fb_result = await fb.feedback_loop(
         fixer="code-fixer",
         validator="test-validator",
-        initial_patch={"patch": fixer_report, "fixed_code": fixer_report},
+        initial_patch=initial_patch,
     )
     results["feedback_loop"] = fb_result
     passed = bool(fb_result.get("success"))
@@ -641,8 +734,15 @@ async def _run_full_pipeline(
     session_id: str,
     description: str = "",
     file_path: str = "",
+    enable_skills: bool = True,
+    enable_compression: bool = True,
 ) -> BugTaskResponse:
-    """运行完整的 15+ 组件集成修复管线。"""
+    """运行完整的 15+ 组件集成修复管线。
+
+    enable_skills / enable_compression：机制开关，默认全开（线上行为不变）。
+    评估 harness（scripts/run_eval_harness.py）用它们跑 2×2 对照实验，
+    量化每个机制的边际贡献。
+    """
     comp = await _init_components()
     vfs = comp["vfs"]
     iso = comp["iso"]
@@ -656,14 +756,21 @@ async def _run_full_pipeline(
     skill_router = comp.get("skill_router")
     skill_assignments = comp.get("skill_assignments", {})
 
+    # 评估对照：关闭 skill 机制 → 不加载/不分配/不注入 skill 管理工具
+    if not enable_skills:
+        skill_manager = None
+        skill_router = None
+        skill_assignments = {}
+
     # 每个会话创建独立实例，防止并发干扰
     from agent.context_compressor import ContextCompressor
     from agent.trajectory_store import TrajectoryStore
     compressor = ContextCompressor(
-        max_context_tokens=6000,
+        # 评估对照：关闭压缩 → 窗口拉到不可能触发阈值（消息仍被记录，只是永不压缩）
+        max_context_tokens=_COMPRESSION_WINDOW if enable_compression else 10**9,
         reserved_output_tokens=2000,
         compression_threshold=0.8,
-        min_messages_keep=4,
+        min_messages_keep=_COMPRESSION_MIN_KEEP,
     )
     traj_store = TrajectoryStore(use_redis=False, use_chroma=False)
 
@@ -688,7 +795,8 @@ async def _run_full_pipeline(
     for i, step in enumerate(agent_plan):
         deps = [j for j in range(i) if agent_plan[j]["agent"] in step.get("depends_on_agents", [])]
         todos.append(TaskItem(
-            title=step["title"],
+            # 防御：任何规划路径漏了 title 都不能把整条管线炸掉
+            title=step.get("title") or step.get("task") or step["agent"],
             agent=step["agent"],
             depends_on=deps if deps else ([] if i == 0 else [i - 1]),
         ))
@@ -710,6 +818,7 @@ async def _run_full_pipeline(
     completed_steps = []
     failed_steps = []
     results: Dict[str, Any] = {}
+    injected_skills: set = set()  # 本次管线真实注入过的 skill（效果归因用）
 
     # ── Step 5: 动态 Agent 流水线 ──
 
@@ -744,14 +853,18 @@ async def _run_full_pipeline(
                     content = skill_manager.load_full_skill(skill_name)
                     if content:
                         extra_skills[skill_name] = content
+                        injected_skills.add(skill_name)
                         logger.info(
                             f"[Pipeline:{session_id}] {agent_name} ← 动态加载 Skill: {skill_name}"
                         )
 
-            # ── 构建 Agent 可调用的 Skill 管理工具 ──
-            from agent.skills.tools import SkillToolsHandler, build_skill_tools_for_agent
-            skill_handler = SkillToolsHandler(skill_manager)
-            skill_tools = build_skill_tools_for_agent(skill_handler)
+            # ── 构建 Agent 可调用的 Skill 管理工具（skill 机制关闭时不注入）──
+            if skill_manager is not None:
+                from agent.skills.tools import SkillToolsHandler, build_skill_tools_for_agent
+                skill_handler = SkillToolsHandler(skill_manager)
+                skill_tools = build_skill_tools_for_agent(skill_handler)
+            else:
+                skill_tools = {}
 
             # 创建 SubAgent（带上下文隔离 + 动态 Skill + Skill 管理工具）
             sub = SubAgent(
@@ -809,7 +922,10 @@ async def _run_full_pipeline(
             "success": result.success,
         })
         traj_store.record_act(session_id, agent_name, "execute", {
-            "report": (result.report or "")[:500],
+            # 轨迹是归纳的学习数据，不是展示字段——[:500] 会把 fixer 的
+            # JSON 报告拦腰截断（截断链反模式的"轨迹展示"环）。完整修复
+            # 产物另存 final_result.fixed_code/patch。
+            "report": (result.report or "")[:2000],
             "step_count": result.step_count,
             "duration": result.duration,
         })
@@ -835,22 +951,15 @@ async def _run_full_pipeline(
         "plan_id": plan.plan_id,
         "completed_steps": completed_steps,
         "failed_steps": failed_steps,
-        "results": {k: {"success": v.success, "report": (v.report or "")[:300]}
+        # results 里混有协议产物（discussion/feedback_loop 为纯 dict），需防御
+        "results": {k: ({"success": v.success, "report": (v.report or "")[:300]}
+                        if hasattr(v, "success")
+                        else {"kind": "protocol",
+                              "success": bool(v.get("agreed", v.get("success")))})
                     for k, v in results.items()},
     })
 
-    # 轨迹落盘
-    fix_result = results.get("test-validator") or results.get("code-fixer") or {}
-    traj_store.save_task_trajectory(
-        session_id,
-        success=len(failed_steps) == 0,
-        final_result={
-            "bug_type": "multi-agent-fix",
-            "bug_location": code_path,
-            "root_cause": (results.get("bug-analyzer") or {}).get("report", "")[:200] if hasattr(results.get("bug-analyzer", {}), 'get') else "",
-            "fix_suggestion": (results.get("code-fixer") or {}).get("report", "")[:200] if hasattr(results.get("code-fixer", {}), 'get') else "",
-        }
-    )
+    # （轨迹落盘移到 final_fix 计算之后——完整修复产物 + skills_used 一起落，见下方）
 
     # ── Step 7: 记忆存储 ──
     await memory.remember_fact(session_id, "code_path", code_path)
@@ -886,6 +995,72 @@ async def _run_full_pipeline(
             "report": _txt(r)[:300],
         })
 
+    # ── 最终修复产物（机器可读、全长、不截断）──
+    # 优先取 feedback loop 的 final_patch（validator 确认过的版本），
+    # 其次解析 fixer 原始报告。旧 bug：这两个字段曾等于 fix_report（[:800]
+    # 截断的 JSON 原文），Defect4J 风格测试执行裁判拿到残缺代码必然 compile_error。
+    final_fix = {"patch": "", "fixed_code": ""}
+    fb_res = results.get("feedback_loop")
+    if isinstance(fb_res, dict):
+        fp = fb_res.get("final_patch")
+        if isinstance(fp, dict):
+            final_fix = {"patch": str(fp.get("patch") or ""),
+                         "fixed_code": str(fp.get("fixed_code") or "")}
+        elif isinstance(fp, str):
+            final_fix = _parse_fix_payload(fp)
+    if not (final_fix["patch"] or final_fix["fixed_code"]):
+        final_fix = _parse_fix_payload(getattr(fixer_r, "report", "") or "")
+
+    # ── diff → 完整代码重放 ──
+    # 真实模型经常只回 unified diff（fixed_code 为空或本身就是 diff 文本），
+    # 下游（web「修复后代码」/ MCP run_java_tests 硬裁判 / 评测）拿到 diff
+    # 直接写盘必然 compile_error。这里拿原始 code 重放，保证 fixed_code
+    # 是完整可编译源码。重放失败（行号对不上）保持原样，不喂错文件。
+    from agent.code_extract import (apply_unified_diff, graft_method,
+                                    has_class_decl, looks_like_diff, strip_code_fence)
+    fc = final_fix.get("fixed_code") or ""
+    if "```" in fc:
+        fc = strip_code_fence(fc)
+    if looks_like_diff(fc):
+        replayed = apply_unified_diff(code, fc)
+        if replayed:
+            fc = replayed
+    if not fc:
+        pt = final_fix.get("patch") or ""
+        if looks_like_diff(pt):
+            replayed = apply_unified_diff(code, pt)
+            if replayed:
+                fc = replayed
+        elif "```" in pt:
+            fc = strip_code_fence(pt)
+    # ── 方法级片段 → 嫁接回完整类 ──
+    # live 实测的又一种输出形状：模型只回修好的方法（无 class 声明），
+    # 按方法名嫁接回原始类。嫁接失败保持原样（宁可回片段也不拼半截文件）。
+    if fc and not has_class_decl(fc) and has_class_decl(code):
+        fc = graft_method(code, fc) or fc
+    if fc:
+        final_fix["fixed_code"] = fc
+
+    # ── 轨迹落盘（放在 final_fix 之后：完整修复产物一起落盘）──
+    # 轨迹是 SkillInducer 的学习数据：fixed_code/patch 给 few-shot 示例，
+    # skills_used 给硬裁判效果归因（apply_hard_verdict → record_outcome），
+    # bug_type 给归纳分组（不再全落 multi-agent-fix 大杂烩）。
+    traj_store.save_task_trajectory(
+        session_id,
+        success=len(failed_steps) == 0,
+        final_result={
+            "bug_type": _classify_bug_type(description, review_report or fix_report),
+            "bug_location": code_path,
+            # SubAgentResult 没有 .get —— 旧写法 hasattr(x,'get') 恒 False 导致两字段恒空
+            "root_cause": ((getattr(analysis_r, "report", "") or "")
+                           or (getattr(review_r, "report", "") or ""))[:400],
+            "fix_suggestion": (getattr(fixer_r, "report", "") or "")[:200],
+            "fixed_code": (final_fix.get("fixed_code") or "")[:6000],
+            "patch": (final_fix.get("patch") or "")[:3000],
+            "skills_used": sorted(injected_skills),
+        }
+    )
+
     return {
         # 新字段
         "task_id": session_id,
@@ -916,8 +1091,8 @@ async def _run_full_pipeline(
             "fix_suggestion": fix_report[:300],
             "confidence": 0.9 if _ok(analysis_r) else 0.5,
         },
-        "patch": fix_report,
-        "fixed_code": fix_report,
+        "patch": final_fix["patch"] or final_fix["fixed_code"] or fix_report,
+        "fixed_code": final_fix["fixed_code"] or final_fix["patch"] or fix_report,
         "test_passed": _ok(validator_r),
         "total_steps": len(agent_plan),
         "steps": dynamic_steps,
@@ -1026,6 +1201,19 @@ async def _maybe_run_dream(force: bool = False):
         _kv_set("skill:dream:meta", "last_summary", report["summary"])
         _last_dream_date = today
         logger.info(f"[Dream] {report['summary']}")
+
+        # ── 升级路线①（AWM）：生命周期整理后，从成功轨迹归纳候选 skill ──
+        # 只学 Validator 判定成功的轨迹；产物入 DRAFT，不参与默认发现，待审晋升。
+        # 默认模板模式（零成本、确定性）；归纳失败绝不影响 dream 主流程。
+        try:
+            from agent.skills.trajectory_induction import SkillInducer
+            induce_report = await SkillInducer(mgr).induce()
+            report["induce"] = induce_report["summary"]
+            _kv_set("skill:dream:meta", "last_induce_summary", induce_report["summary"])
+            logger.info(f"[Induce] {induce_report['summary']}")
+        except Exception as ie:
+            logger.warning(f"[Induce] skipped: {ie}")
+
         return report
     except Exception as e:
         logger.warning(f"[Dream] skipped: {e}")
@@ -1419,6 +1607,59 @@ async def trigger_dream(force: bool = False):
             "last_summary": _kv_get("skill:dream:meta", "last_summary"),
         }
     return {"status": "ok", **report}
+
+
+# ── 轨迹归纳（AWM 路线：自我进化闭环最后一环）──
+
+@app.post("/api/skills/induce")
+async def trigger_induce(min_support: int = 1, use_llm: bool = False):
+    """从成功修复轨迹归纳候选 Skill（AWM: Agent Workflow Memory 路线）。
+
+    - 只学 success=True 的轨迹（Validator 判定 = AWM 的 correct-only 过滤器）
+    - 产物入 DRAFT scope：不参与默认发现，审核后 promote 晋升
+    - use_llm=true 用 LLM 精炼 body（需 .env 的 API key）；默认模板模式（零成本、确定性）
+    - min_support: 一个 bug_type 分组至少几条成功轨迹才归纳（生产建议 2-3）
+    """
+    comps = await _init_components()
+    mgr = comps.get("skill_manager")
+    if mgr is None:
+        raise HTTPException(status_code=503, detail="SkillManager not available")
+
+    llm_config = None
+    if use_llm:
+        llm_config = {
+            "api_key": os.environ.get("DEEPSEEK_API_KEY") or os.environ.get("OPENAI_API_KEY"),
+            "base_url": os.environ.get("DEEPSEEK_BASE_URL") or os.environ.get("OPENAI_BASE_URL"),
+            "model": os.environ.get("INDUCE_MODEL", "deepseek-chat"),
+        }
+
+    from agent.skills.trajectory_induction import SkillInducer
+    report = await SkillInducer(mgr, min_support=min_support, llm_config=llm_config).induce()
+    return {"status": "ok", **report}
+
+
+@app.get("/api/skills/drafts")
+async def list_draft_skills():
+    """列出待审核的自动归纳候选 Skill（DRAFT scope）。"""
+    comps = await _init_components()
+    mgr = comps.get("skill_manager")
+    if mgr is None:
+        raise HTTPException(status_code=503, detail="SkillManager not available")
+    from agent.skills.progressive import SkillScope
+    fms = mgr.list_frontmatters(include_draft=True)
+    return {"drafts": [f.to_dict() for f in fms if f.scope == SkillScope.DRAFT]}
+
+
+@app.post("/api/skills/{name}/promote")
+async def promote_skill_api(name: str):
+    """审核通过：DRAFT 候选 Skill 晋升到 USER（此后参与默认发现与路由）。"""
+    comps = await _init_components()
+    mgr = comps.get("skill_manager")
+    if mgr is None:
+        raise HTTPException(status_code=503, detail="SkillManager not available")
+    if not mgr.promote_skill(name):
+        raise HTTPException(status_code=404, detail=f"draft skill not found: {name}")
+    return {"status": "ok", "skill": name, "new_scope": "user"}
 
 
 # ── SPA 托管 ────────────────────────────────────────────────────

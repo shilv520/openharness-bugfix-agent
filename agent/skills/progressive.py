@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 from dataclasses import dataclass, field, asdict
 from datetime import datetime
 from enum import Enum
@@ -33,6 +34,7 @@ class SkillScope(str, Enum):
     DOWNLOADED = "downloaded"  # Downloaded from external sources
     SKILL_MANAGEMENT = "skill-management"  # Meta-skill for self-management
     ARCHIVED = "archived"    # 低频 skill 归档区（外置记忆：不参与默认发现，仍可语义检索/按需加载）
+    DRAFT = "draft"          # 自动归纳的候选 skill 暂存区（AWM 路线：不参与默认发现，审核后 promote 到 USER）
 
 
 @dataclass
@@ -55,6 +57,12 @@ class SkillFrontmatter:
     hit_count: int = 0        # 命中次数（统计机制 = memory，驱动生命周期升降级）
     last_hit_at: str = ""     # 最近命中时间（ISO）
     archived_from: str = ""   # 归档前的原 scope（用于恢复；空表示未归档）
+    # ── 效果计数（效果驱动生命周期）──
+    # hit_count 只说明"被用过"，不说明"用了有用"。这两个字段由硬裁判
+    # 回写驱动：skill 注入的任务被硬裁判判 pass → effective_hits+1，
+    # 判 fail → failed_hits+1。做梦机制按 effective/(eff+fail) 升降级。
+    effective_hits: int = 0   # 注入后任务过硬裁判的次数
+    failed_hits: int = 0      # 注入后任务被硬裁判判挂的次数
 
     def to_dict(self) -> Dict:
         d = asdict(self)
@@ -80,6 +88,8 @@ class SkillFrontmatter:
             hit_count=int(data.get("hit_count", 0) or 0),
             last_hit_at=data.get("last_hit_at", ""),
             archived_from=data.get("archived_from", ""),
+            effective_hits=int(data.get("effective_hits", 0) or 0),
+            failed_hits=int(data.get("failed_hits", 0) or 0),
         )
 
     @property
@@ -163,6 +173,19 @@ def compute_checksum(content: str) -> str:
     return hashlib.sha256(content.encode()).hexdigest()[:16]
 
 
+def safe_relative_path(p: Path) -> str:
+    """相对 cwd 的路径；不在 cwd 下（临时目录/外部部署）时退化为绝对路径。
+
+    统一替换各处 `str(p.resolve().relative_to(Path.cwd()))`，
+    后者在 skills_root 位于 cwd 之外时直接抛 ValueError。
+    """
+    rp = p.resolve()
+    try:
+        return str(rp.relative_to(Path.cwd()))
+    except ValueError:
+        return str(rp)
+
+
 def get_body_only(content: str) -> str:
     """Return the SKILL.md body (everything after the frontmatter)."""
     if not content.startswith("---"):
@@ -171,6 +194,32 @@ def get_body_only(content: str) -> str:
     if end_idx == -1:
         return content
     return content[end_idx + 4:].lstrip("\n")
+
+
+def set_frontmatter_scope(content: str, scope_value: str) -> str:
+    """只重写 frontmatter 里的 scope 字段，其余行逐字节原样保留。
+
+    最小改动：定位首个 `---` 块，替换 `scope:` 行的值；块内没有 scope 行
+    就在块尾补一行。不做整表重新序列化——parse_frontmatter 只认已知字段，
+    重新序列化会丢自定义字段（promote 要求其余字段原样保留）。
+    """
+    if not content.startswith("---"):
+        return content
+    end_idx = content.find("\n---", 4)
+    if end_idx == -1:
+        return content
+
+    block = content[4:end_idx]
+    lines = block.split("\n")
+    replaced = False
+    for i, line in enumerate(lines):
+        if re.match(r"^\s*scope\s*:", line):
+            lines[i] = f"scope: {scope_value}"
+            replaced = True
+            break
+    if not replaced:
+        lines.append(f"scope: {scope_value}")
+    return content[:4] + "\n".join(lines) + content[end_idx:]
 
 
 def make_frontmatter_block(fm: SkillFrontmatter) -> str:

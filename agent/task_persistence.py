@@ -374,16 +374,31 @@ class TaskPersistence:
 
         self._key_prefix = "task_persistence"
         self._redis_available = False
+        self._last_redis_probe = 0.0  # Redis 探测负缓存时间戳（monotonic）
+
+    # Redis 不可用时的探测冷却（秒）。没有它，每个 tp 操作都会重新探测，
+    # 而 Windows 上 localhost 先走 IPv6、无监听时要等 ~21s TCP 超时才回退，
+    # 等于所有走 TaskPersistence 的接口都被拖 20s+（/api/health 都超时）。
+    _REDIS_PROBE_COOLDOWN = 60.0
 
     async def _ensure_storage(self) -> StorageBackend:
-        """确保存储可用（auto 模式下尝试升级到 Redis）"""
+        """确保存储可用（auto 模式下尝试升级到 Redis）。
+
+        探测有三重保护：① 60s 负缓存（冷却期内直接返回文件后端）；
+        ② socket 1s 快失败（不再等 IPv6 超时）；③ 探测客户端用完即关（不泄漏连接）。
+        """
         if isinstance(self._storage, FileStorageBackend) and not self._redis_available:
-            # 尝试连接 Redis
+            now = time.monotonic()
+            if now - self._last_redis_probe < self._REDIS_PROBE_COOLDOWN:
+                return self._storage
+            self._last_redis_probe = now
+            test_redis = None
             try:
                 import redis.asyncio as aioredis
                 test_redis = await aioredis.from_url(
                     "redis://localhost:6379/0",
                     encoding="utf-8", decode_responses=True,
+                    socket_connect_timeout=1.0, socket_timeout=1.0,
                 )
                 await test_redis.ping()
                 self._storage = RedisStorageBackend()
@@ -391,6 +406,15 @@ class TaskPersistence:
                 logger.info("[TaskPersistence] Upgraded to Redis backend")
             except Exception:
                 pass
+            finally:
+                if test_redis is not None:
+                    try:
+                        await test_redis.aclose()
+                    except Exception:
+                        try:
+                            await test_redis.close()
+                        except Exception:
+                            pass
         return self._storage
 
     # ── 键名生成 ─────────────────────────────────────────────

@@ -306,41 +306,17 @@ class SubAgent:
     # ── LLM 调用 ──────────────────────────────────────────────
 
     async def _call_llm(self, messages: List[Dict[str, str]]) -> str:
-        """调用LLM API"""
-        import aiohttp
+        """调用 LLM。
 
-        api_key = self.llm_config.get("api_key") or self.llm_config.get("openai_api_key")
-        base_url = self.llm_config.get("base_url") or self.llm_config.get("openai_base_url", "https://api.deepseek.com/v1")
-        model = self.llm_config.get("model", "deepseek-chat")
+        统一走 agent.llm_client.llm_complete：自动适配 Anthropic Messages
+        (/v1/messages + x-api-key) 与 OpenAI Chat Completions 两种协议，
+        凭据/端点从环境或 self.llm_config 解析（环境 ANTHROPIC_* 优先）。
+        """
+        from agent.llm_client import llm_complete
 
-        if not api_key:
-            # 尝试从环境变量获取
-            import os
-            api_key = os.environ.get("DEEPSEEK_API_KEY") or os.environ.get("OPENAI_API_KEY")
-
-        headers = {
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
-        }
-        payload = {
-            "model": model,
-            "messages": messages,
-            "max_tokens": 2000,
-            "temperature": 0.3,
-        }
-
-        async with aiohttp.ClientSession() as session:
-            async with session.post(
-                f"{base_url}/chat/completions",
-                headers=headers,
-                json=payload,
-                timeout=aiohttp.ClientTimeout(total=60),
-            ) as resp:
-                if resp.status != 200:
-                    text = await resp.text()
-                    raise RuntimeError(f"LLM API error {resp.status}: {text[:200]}")
-                data = await resp.json()
-                return data["choices"][0]["message"]["content"]
+        return await llm_complete(
+            messages, max_tokens=2000, temperature=0.3, config=self.llm_config
+        )
 
     # ── Prompt 构建 ───────────────────────────────────────────
 

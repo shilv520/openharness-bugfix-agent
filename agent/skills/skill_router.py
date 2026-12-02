@@ -356,20 +356,10 @@ class SkillRouter:
         self, skill: SkillFrontmatter, agents: List[str]
     ) -> List[str]:
         """关键词评分不足时，用 LLM 做一次轻量语义分类。"""
-        import httpx
+        from agent.llm_client import is_llm_configured, llm_complete
 
-        api_key = (
-            self.llm_config.get("api_key")
-            or os.environ.get("DEEPSEEK_API_KEY")
-            or os.environ.get("OPENAI_API_KEY")
-        )
-        if not api_key:
+        if not is_llm_configured():
             return []
-
-        base_url = self.llm_config.get(
-            "base_url", "https://api.deepseek.com/v1"
-        )
-        model = self.llm_config.get("model", "deepseek-chat")
 
         # 用 Agent 的能力描述而非关键词列表，LLM 理解更准确
         agent_roles = {
@@ -397,23 +387,15 @@ Agent 职责:
 只输出 JSON，不要其他内容。"""
 
         try:
-            async with httpx.AsyncClient(timeout=15) as client:
-                resp = await client.post(
-                    f"{base_url}/chat/completions",
-                    headers={"Authorization": f"Bearer {api_key}"},
-                    json={
-                        "model": model,
-                        "messages": [{"role": "user", "content": prompt}],
-                        "temperature": 0,
-                        "max_tokens": 80,
-                    },
-                )
-                content = resp.json()["choices"][0]["message"]["content"]
-                import re
-                match = re.search(r"\[[\s\S]*?\]", content)
-                if match:
-                    result = json.loads(match.group())
-                    return [a for a in result if a in agents]
+            content = await llm_complete(
+                [{"role": "user", "content": prompt}],
+                max_tokens=80, temperature=0, config=self.llm_config,
+            )
+            import re
+            match = re.search(r"\[[\s\S]*?\]", content or "")
+            if match:
+                result = json.loads(match.group())
+                return [a for a in result if a in agents]
         except Exception as e:
             logger.warning(f"[SkillRouter] LLM match failed: {e}")
 

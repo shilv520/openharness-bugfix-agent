@@ -58,6 +58,10 @@ from .offline_memory import (
     SkillDreamer,
 )
 
+from .trajectory_induction import (
+    SkillInducer,
+)
+
 # ── Legacy: Static Skill Loading (backward compatible) ──────────
 
 from .loader import (
@@ -106,6 +110,8 @@ __all__ = [
     "AGENT_KEYWORD_TIERS",
     # Offline memory (做梦)
     "SkillDreamer",
+    # Trajectory → Skill induction (AWM 路线)
+    "SkillInducer",
     # Legacy
     "SkillDefinition",
     "SkillRegistry",

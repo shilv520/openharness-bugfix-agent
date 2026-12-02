@@ -356,12 +356,12 @@ class FeedbackProtocol:
 {json.dumps(patch, indent=2, ensure_ascii=False)}
 
 请验证补丁是否正确，输出JSON：
-{
+{{
   "passed": true/false,
   "issues": ["问题1", "问题2"],  // 如果失败，列出问题
   "suggestions": ["建议1", "建议2"],  // 给Fixer的建议
   "confidence": 0.X
-}
+}}
 
 只输出JSON。"""
 
@@ -405,12 +405,12 @@ class FeedbackProtocol:
 {json.dumps(original_patch, indent=2, ensure_ascii=False)}
 
 请根据反馈调整补丁，输出JSON：
-{
+{{
   "patch": "调整后的补丁内容",
   "fixed_code": "调整后的完整代码",
   "adjustment_reason": "为什么这样调整",
   "confidence": 0.X
-}
+}}
 
 只输出JSON。"""
 

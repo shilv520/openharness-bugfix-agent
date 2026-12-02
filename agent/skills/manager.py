@@ -28,7 +28,8 @@ from .progressive import (
     SkillFrontmatter, SkillScope,
     parse_frontmatter, extract_frontmatter_only,
     load_full_content, get_body_only,
-    make_frontmatter_block, compute_checksum,
+    make_frontmatter_block, set_frontmatter_scope, compute_checksum,
+    safe_relative_path,
 )
 from .persistence import SkillPersistence
 
@@ -110,7 +111,7 @@ class SkillManager:
                     if not new_fm.name:
                         new_fm.name = child.name if child.is_dir() else child.stem
                     new_fm.scope = scope
-                    new_fm.path = str(skill_md.resolve().relative_to(Path.cwd()))
+                    new_fm.path = safe_relative_path(skill_md)
 
                     # Incremental: skip if checksum unchanged
                     existing = self.persistence.get_skill_meta(new_fm.name)
@@ -156,7 +157,9 @@ class SkillManager:
     # Stage 2: Progressive Discovery
     # ═══════════════════════════════════════════════════════════════
 
-    def list_frontmatters(self, scope: str = None, include_archived: bool = False) -> List[SkillFrontmatter]:
+    def list_frontmatters(
+        self, scope: str = None, include_archived: bool = False, include_draft: bool = False,
+    ) -> List[SkillFrontmatter]:
         """Lists all skills — frontmatter only (name + description + tags + version).
 
         Agent calls this at startup to discover available skills
@@ -166,6 +169,9 @@ class SkillManager:
         (外置记忆) and are only brought back via semantic search / explicit
         restore, not during routine discovery.
 
+        Draft skills（自动归纳的候选）同样默认排除 — 审核 promote 之前
+        不参与默认发现，防止未经验证的归纳结果污染路由。
+
         Corresponds to: Agent `ls /skills/{scope}/` in the PDF project.
         """
         fms = self.persistence.list_skills(scope)
@@ -174,6 +180,8 @@ class SkillManager:
             fms = self._scan_fs_frontmatters(scope)
         if not include_archived:
             fms = [f for f in fms if f.scope != SkillScope.ARCHIVED]
+        if not include_draft:
+            fms = [f for f in fms if f.scope != SkillScope.DRAFT]
         return sorted(fms, key=lambda f: f.name)
 
     def load_full_skill(self, name: str) -> Optional[str]:
@@ -309,7 +317,7 @@ class SkillManager:
                 if not fm.name:
                     fm.name = skill_dir_name
                 fm.scope = scope
-                fm.path = str(skill_md.resolve().relative_to(Path.cwd()))
+                fm.path = safe_relative_path(skill_md)
                 fm.created_at = datetime.now().isoformat()
 
                 self.persistence.store_skill_content(fm, content)
@@ -352,7 +360,7 @@ class SkillManager:
         skill_md.write_text(full_content, encoding="utf-8")
 
         fm.checksum = compute_checksum(full_content)
-        fm.path = str(skill_md.resolve().relative_to(Path.cwd()))
+        fm.path = safe_relative_path(skill_md)
 
         self.persistence.store_skill_content(fm, full_content)
         self._content_cache[name] = full_content
@@ -399,7 +407,7 @@ class SkillManager:
         # 写回文件
         skill_md.write_text(full_content, encoding="utf-8")
         existing_fm.checksum = compute_checksum(full_content)
-        existing_fm.path = str(skill_md.resolve().relative_to(Path.cwd()))
+        existing_fm.path = safe_relative_path(skill_md)
 
         # 更新持久化
         self.persistence.store_skill_content(existing_fm, full_content)
@@ -753,7 +761,7 @@ class SkillManager:
 
         # Update metadata
         fm.scope = target_scope
-        fm.path = str((new_dir / "SKILL.md").resolve().relative_to(Path.cwd()))
+        fm.path = safe_relative_path(new_dir / "SKILL.md")
         fm.updated_at = datetime.now().isoformat()
 
         # Remove from old scope index
@@ -815,9 +823,144 @@ class SkillManager:
         logger.info(f"[SkillManager] restored {name}: archived → {target.value}")
         return True
 
+    def promote_skill(self, name: str, target: SkillScope = SkillScope.USER) -> bool:
+        """把 DRAFT（自动归纳候选）skill 审核晋升到正式 scope，**落盘持久生效**。
+
+        轨迹归纳（SkillInducer）产出的 skill 先入 DRAFT——不参与默认发现、
+        不被路由分配。人工或 Agent 审核内容后调用本方法晋升，晋升后才进入
+        发现/路由/命中统计的正常生命周期。
+
+        三步落盘（任何一步失败整体回滚，不留半状态）：
+          ① 磁盘移动：skills/draft/<name>/ → skills/<target>/<name>/
+             （文件式 draft/<name>.md 同样支持）
+          ② frontmatter：SKILL.md 里的 scope 重写为 target，其余字段逐字保留
+          ③ 持久层：scope/path/checksum 元数据同步更新
+             （hit_count/effective_hits/failed_hits 等原样保留）
+
+        为什么必须落盘：sync_all 按「目录即 scope」扫描重建元数据，server
+        启动只给 user/downloaded 分配路由。只翻内存的话，进程一重启 skill
+        就变回 DRAFT，晋升过的 skill 永远不会被注入（消融实验的前置条件）。
+        """
+        fm = self.persistence.get_skill_meta(name)
+        if fm is None or fm.scope != SkillScope.DRAFT:
+            logger.warning(f"[SkillManager] promote: '{name}' 不是 DRAFT skill")
+            return False
+        if target == SkillScope.DRAFT:
+            logger.warning(f"[SkillManager] promote: 目标 scope 不能是 DRAFT ('{name}')")
+            return False
+
+        draft_root = self.skills_root / _scope_dir(SkillScope.DRAFT)
+        target_root = self.skills_root / _scope_dir(target)
+
+        # 磁盘形态：目录式（draft/<name>/SKILL.md）优先，其次文件式（draft/<name>.md）
+        old_dir, new_dir = draft_root / name, target_root / name
+        old_file, new_file = draft_root / f"{name}.md", target_root / f"{name}.md"
+        if old_dir.is_dir():
+            src, dst = old_dir, new_dir
+            src_md, dst_md = old_dir / "SKILL.md", new_dir / "SKILL.md"
+        elif old_file.is_file():
+            src, dst = old_file, new_file
+            src_md, dst_md = old_file, new_file
+        else:
+            src = dst = src_md = dst_md = None  # 磁盘无实体，只存在于持久层
+
+        original_content: Optional[str] = None
+        new_content: Optional[str] = None
+        moved = False
+        rewritten = False
+        # 元数据快照：fallback 模式下 get_skill_meta 返回的就是存储里的同一对象，
+        # 中途失败必须连字段一起还原，否则又是半状态
+        old_scope, old_path = fm.scope, fm.path
+        old_checksum, old_updated_at = fm.checksum, fm.updated_at
+
+        try:
+            if dst is not None and dst.exists():
+                raise FileExistsError(f"目标位置已存在，拒绝覆盖: {dst}")
+
+            if src is not None:
+                # ① 磁盘移动
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(src), str(dst))
+                moved = True
+                # ② frontmatter scope 重写（最小改动，其余字段原样保留）
+                if dst_md.exists():
+                    original_content = dst_md.read_text(encoding="utf-8")
+                    new_content = set_frontmatter_scope(
+                        original_content, _scope_dir(target)
+                    )
+                    if new_content != original_content:
+                        dst_md.write_text(new_content, encoding="utf-8")
+                        rewritten = True
+            else:
+                logger.warning(
+                    f"[SkillManager] promote: '{name}' 磁盘上没有 draft 实体，"
+                    f"只更新持久层元数据（重启后以磁盘扫描为准）"
+                )
+
+            # ③ 持久层元数据同步（fm 上的效果计数字段不动，随 store_skill 原样写回）
+            fm.scope = target
+            if dst_md is not None:
+                fm.path = safe_relative_path(dst_md)
+            if rewritten:
+                fm.checksum = compute_checksum(new_content)
+            fm.updated_at = datetime.now().isoformat()
+            self.persistence.store_skill(fm)
+
+            # Redis 旧 scope 索引清理（防止 draft 集合残留幽灵成员）
+            if self.persistence._redis:
+                try:
+                    self.persistence._redis.srem(
+                        self.persistence._redis_key_scope(SkillScope.DRAFT.value), name
+                    )
+                except Exception:
+                    pass
+
+            # 内存缓存：内容变了直接换新，没变则清掉等下次从新路径重读
+            if rewritten:
+                self._content_cache[name] = new_content
+            else:
+                self._content_cache.pop(name, None)
+
+            disk_state = (
+                "moved+frontmatter" if rewritten else ("moved" if moved else "metadata-only")
+            )
+            logger.info(
+                f"[SkillManager] promoted {name}: draft → {target.value} (disk={disk_state})"
+            )
+            return True
+
+        except Exception as e:
+            # 回滚已完成的步骤：frontmatter 还原 → 目录移回 → 元数据未动过无需回滚
+            logger.error(f"[SkillManager] promote failed for '{name}': {e} — 回滚")
+            try:
+                if rewritten and dst_md is not None and dst_md.exists():
+                    dst_md.write_text(original_content, encoding="utf-8")
+                if moved and dst.exists():
+                    src.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(dst), str(src))
+                # 元数据还原（store_skill 尽力写回，失败只记日志）
+                fm.scope, fm.path = old_scope, old_path
+                fm.checksum, fm.updated_at = old_checksum, old_updated_at
+                try:
+                    self.persistence.store_skill(fm)
+                except Exception:
+                    pass
+                self._content_cache.pop(name, None)
+                logger.info(f"[SkillManager] promote 已完整回滚: '{name}'")
+            except Exception as rb_err:
+                logger.error(
+                    f"[SkillManager] promote 回滚失败: '{name}': {rb_err} — "
+                    f"需人工修复: {src} ↔ {dst}"
+                )
+            return False
+
     def record_usage(self, name: str) -> bool:
         """透传：记录一次 skill 命中（供外部/工具层直接调用）。"""
         return self.persistence.record_usage(name)
+
+    def record_outcome(self, name: str, passed: bool) -> bool:
+        """透传：记录一次硬裁判效果样本（注入该 skill 的任务 pass/fail）。"""
+        return self.persistence.record_outcome(name, passed)
 
     async def search_skills(
         self, query: str, top_k: int = 5, scope: str = None,
@@ -857,7 +1000,7 @@ class SkillManager:
                     if not fm.name:
                         fm.name = child.name if child.is_dir() else child.stem
                     fm.scope = sc
-                    fm.path = str(skill_md.resolve().relative_to(Path.cwd()))
+                    fm.path = safe_relative_path(skill_md)
                     fms.append(fm)
                 except Exception as e:
                     logger.warning(f"[SkillManager] scan failed for {skill_md}: {e}")

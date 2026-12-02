@@ -263,6 +263,74 @@ class TrajectoryStore:
                 return json.load(f)
         return None
 
+    def apply_hard_verdict(
+        self, bug_id: str, status: str, detail: str = "", skill_manager=None,
+    ) -> bool:
+        """把硬裁判（真编译+真跑测试）的判定回写进已落盘的轨迹。
+
+        这是效果闭环的入口，两个消费方：
+          1. SkillInducer 的 correct-only 过滤器——有 hard_verdict 就以它为准，
+             没有才退回内部 Validator 的 success 标志（LLM 自判会把
+             「return 0 冒充 -1」这种错修标成 success，污染归纳学习集）。
+          2. skill 效果计数——轨迹 final_result.skills_used 里记着这次
+             注入了哪些 skill，pass → effective_hits+1，fail → failed_hits+1，
+             做梦机制按效果升降级。
+
+        Args:
+            bug_id: 轨迹的 session_id（文件名前缀）。
+            status: 裁判状态，"pass" 视为通过，其余（fail/compile_error/timeout）视为未通过。
+            skill_manager: 提供时同步更新 skills_used 的效果计数。
+        Returns:
+            是否成功回写（找不到轨迹文件返回 False）。
+        """
+        target = None
+        for file in TRAJECTORY_DIR.glob(f"{bug_id}_*.json"):
+            target = file
+            break
+        if target is None:
+            logger.warning(f"[TrajectoryStore] hard_verdict 回写失败：找不到轨迹 {bug_id}_*.json")
+            return False
+
+        try:
+            with open(target, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception as e:
+            logger.warning(f"[TrajectoryStore] 轨迹读取失败 {target.name}: {e}")
+            return False
+
+        passed = (status == "pass")
+        data["hard_verdict"] = {
+            "status": status,
+            "passed": passed,
+            "detail": (detail or "")[:300],
+            "at": datetime.now().isoformat(),
+        }
+
+        # skill 效果归因
+        skills_used = (data.get("final_result") or {}).get("skills_used") or []
+        outcomes_updated = []
+        if skill_manager is not None and skills_used:
+            for name in skills_used:
+                try:
+                    if skill_manager.record_outcome(name, passed):
+                        outcomes_updated.append(name)
+                except Exception as e:
+                    logger.warning(f"[TrajectoryStore] record_outcome({name}) 失败: {e}")
+        data.setdefault("stats", {})["skill_outcomes_updated"] = outcomes_updated
+
+        try:
+            with open(target, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+        except Exception as e:
+            logger.warning(f"[TrajectoryStore] 轨迹回写失败 {target.name}: {e}")
+            return False
+
+        logger.info(
+            f"[TrajectoryStore] hard_verdict={status} 回写 {target.name}"
+            + (f"，skill 效果更新: {outcomes_updated}" if outcomes_updated else "")
+        )
+        return True
+
     def list_all_trajectories(self) -> List[Dict]:
         """列出所有轨迹"""
         trajectories = []
